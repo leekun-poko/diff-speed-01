@@ -23,26 +23,27 @@
 //      code unit by code unit whenever both hashes and the length agree, so
 //      id equality is exactly line equality. The search then compares ints
 //      instead of strings, and the patch slices only the lines it prints.
-//   2. The middle (what prefix/suffix trimming leaves) is usually a long
-//      text with small, scattered edits. Lines occurring exactly once in
-//      each side pair up; the longest increasing subsequence of those pairs
-//      is a chain of anchors, and a maximal run of at least 3 anchors that
-//      step together in both texts is kept outright and splits the middle
-//      into small gaps. Each gap is solved by an exact replica of the house
-//      search (point 3), so every ambiguous corner — swapped neighbours,
-//      repeated-line runs, moved blocks — is decided by the house rule
-//      itself, inside a gap, never by the anchor shortcut. A moved block's
-//      lines pair up at a different offset, but the longest chain cannot
-//      take them without dropping the far longer chain of unmoved lines
-//      through the region they jumped, so moved blocks stay inside gaps.
-//   3. The exact replica runs the house greedy search on flat typed arrays:
-//      a distance pass first (frontier only), then a storage pass that
-//      records each step's predecessor in triangular arrays, then a
-//      backtrack. The forward choice is recomputed with the house formulas
-//      (the candidate further into the old text, the deletion on a tie), so
-//      the script is the house script, not merely a shortest one.
-//   4. If the anchors are too few, or any gap is large, the replica is run
-//      on the whole middle instead. Small middles go straight to it too.
+//   2. The middle (what prefix/suffix trimming leaves) is solved by an
+//      exact replica of the house greedy search on flat typed arrays: one
+//      storage pass records each step's end position and edit kind in a
+//      triangular array (positions stored biased, so the record needs no
+//      fill pass), then a backtrack derives each step's predecessor from
+//      its recorded kind. Every forward choice is made with the house
+//      formulas (the candidate further into the old text, the deletion
+//      on a tie), so the script is the house script, not merely a
+//      shortest one.
+//   3. When the edit distance is so large that the triangular record
+//      would exhaust memory, the same search is replayed window by window
+//      from frontier snapshots instead (the next level depends only on
+//      the current level's row), which keeps the record bounded and makes
+//      the same choices.
+//
+// An anchor-segmented shortcut (unique-line pairs, an LIS chain, gaps
+// solved exactly) used to split the middle; adversarial testing with
+// moved blocks competing against the main line showed it could keep a
+// chain the house search would not — in one case at exactly the same
+// edit count as the house script, so no distance verification could
+// have caught it — so it was removed and the replica stands alone.
 //
 // Nothing is kept between calls: every run() interns and solves afresh.
 
@@ -139,16 +140,34 @@ function editDistance(a, ao, an, b, bo, bn) {
   if (an === 0) return bn;
   if (bn === 0) return an;
   const maxD = an + bn;
-  const off = maxD + 1;
-  const v = new Int32Array(2 * maxD + 3).fill(-2);
+  const off = an + bn + 1;
+  const v = new Int32Array(2 * (an + bn) + 3).fill(-2);
+  // Snake memo, per diagonal: the furthest old position a single snake on
+  // that diagonal has verified, and the position that snake started from.
+  // A later snake on the same diagonal whose start lies inside the verified
+  // stretch may jump straight to its end instead of re-walking it; the
+  // frontier values are unchanged, only the re-walking is saved.
+  const reach = new Int32Array(2 * (an + bn) + 3).fill(-1);
+  const reachFrom = new Int32Array(2 * (an + bn) + 3);
   v[off + 1] = 0;
   for (let d = 0; d <= maxD; d++) {
     for (let k = -d; k <= d; k += 2) {
       let x;
       if (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) x = v[off + k + 1];
       else x = v[off + k - 1] + 1;
+      const start = x;
+      const r = reach[off + k];
+      const rf = reachFrom[off + k];
+      // Jump only over a stretch one earlier snake verified end to end:
+      // the recorded interval [rf, r] was walked by that snake, and this
+      // snake's own walk then covers everything past r, so the union the
+      // next snake may trust is [rf, x] after a jump and [start, x]
+      // after a plain walk.
+      const jumped = rf <= x && x <= r;
+      if (jumped) x = r;
       let y = x - k;
       while (x < an && y < bn && a[ao + x] === b[bo + y]) { x++; y++; }
+      if (x > r) { reach[off + k] = x; reachFrom[off + k] = jumped ? rf : start; }
       v[off + k] = x;
       if (x >= an && y >= bn) return d;
     }
@@ -157,35 +176,63 @@ function editDistance(a, ao, an, b, bo, bn) {
   return maxD;
 }
 
-/** The house script for one stretch, by storage pass and backtrack. */
+/**
+ * The house script for one stretch. The storage pass records the search
+ * directly, sized for the largest distance the record may hold; it finds
+ * the final step itself, so no separate distance pass runs first. When
+ * the distance outgrows the record, the same search is replayed window
+ * by window from frontier snapshots (checkpointScript), so a stretch
+ * with a very large edit distance cannot exhaust memory the way a full
+ * triangular record would. Both paths make the same choices.
+ */
+const STORAGE_CAP = 24_000_000; // steps held by the full record
+const STORAGE_D_MAX = 6927; // the largest d whose triangle fits the cap
+
 function exactScript(a, ao, an, b, bo, bn) {
   if (an === 0) return bn === 0 ? [] : [[INSERT, bn]];
   if (bn === 0) return [[DELETE, an]];
+  const dTry = Math.min(an + bn, STORAGE_D_MAX);
+  const size = (dTry * (dTry + 1)) / 2 + dTry + 1;
+  const runs = storageScript(a, ao, an, b, bo, bn, dTry, size);
+  if (runs !== null) return runs;
   const D = editDistance(a, ao, an, b, bo, bn);
+  return checkpointScript(a, ao, an, b, bo, bn, D);
+}
+
+/**
+ * The house script for one stretch, by storage pass and backtrack, or
+ * null when no step reaches both ends within maxD levels (the caller
+ * then knows the distance is larger and switches to the checkpointed
+ * replay). Only each step's end position and edit kind are recorded;
+ * the backtrack derives the predecessor and the post-edit position
+ * from the kind.
+ *
+ * Positions are stored biased by 2, so the array's zero fill reads
+ * back as the invalid position -2 and no explicit fill pass is needed
+ * over what may be a very large record.
+ */
+function storageScript(a, ao, an, b, bo, bn, maxD, size) {
   // Triangular storage: step (d, k) lives at d*(d+1)/2 + (k+d)/2.
-  const size = (D * (D + 1)) / 2 + D + 1;
-  const endX = new Int32Array(size).fill(-2); // oldPos after the step's snake
-  const editX = new Int32Array(size); // oldPos right after the step's edit
-  const prev = new Int32Array(size); // predecessor step's index
+  const endX = new Int32Array(size); // oldPos after the step's snake, biased +2
   const kind = new Uint8Array(size); // the edit that made the step
-  const at = (d, k) => (d * (d + 1)) / 2 + ((k + d) >> 1);
 
   // Step (0, 0): no edit yet, just the opening snake.
   let x = -1;
   let y = -1;
   while (x + 1 < an && y + 1 < bn && a[ao + x + 1] === b[bo + y + 1]) { x++; y++; }
-  endX[0] = x;
-  editX[0] = -1;
+  endX[0] = x + 2;
   let finalStep = -1;
+  let finalD = 0;
   if (x + 1 >= an && y + 1 >= bn) finalStep = 0;
 
-  for (let d = 1; finalStep < 0 && d <= D; d++) {
-    for (let k = -d; k <= d; k += 2) {
-      const cur = at(d, k);
-      const removeIdx = k > -d ? at(d - 1, k - 1) : -1;
-      const addIdx = k < d ? at(d - 1, k + 1) : -1;
-      const removeX = removeIdx >= 0 ? endX[removeIdx] : -2;
-      const addX = addIdx >= 0 ? endX[addIdx] : -2;
+  let prevBase = 0; // triangular index of step (d-1, -(d-1))
+  for (let d = 1; finalStep < 0 && d <= maxD; d++) {
+    const base = (d * (d + 1)) / 2; // triangular index of step (d, -d)
+    for (let j = 0; j <= d; j++) {
+      const k = 2 * j - d;
+      const cur = base + j;
+      const removeX = j > 0 ? endX[prevBase + j - 1] - 2 : -2;
+      const addX = j < d ? endX[prevBase + j] - 2 : -2;
       const canRemove = removeX !== -2 && removeX + 1 < an;
       const canAdd = addX !== -2 && addX - k < bn;
       if (!canRemove && !canAdd) continue; // stays invalid (-2), as the house leaves it undefined
@@ -194,36 +241,45 @@ function exactScript(a, ao, an, b, bo, bn) {
       const byDeletion = canRemove ? removeX + 1 : -2;
       const byInsertion = canAdd ? addX : -2;
       let oldPos;
-      if (byDeletion >= byInsertion) {
-        oldPos = removeX + 1;
-        prev[cur] = removeIdx;
-        kind[cur] = DELETE;
-      } else {
-        oldPos = addX;
-        prev[cur] = addIdx;
-        kind[cur] = INSERT;
-      }
-      editX[cur] = oldPos;
+      let kd;
+      if (byDeletion >= byInsertion) { oldPos = removeX + 1; kd = DELETE; }
+      else { oldPos = addX; kd = INSERT; }
+      kind[cur] = kd;
       let newPos = oldPos - k;
       while (oldPos + 1 < an && newPos + 1 < bn && a[ao + oldPos + 1] === b[bo + newPos + 1]) {
         oldPos++;
         newPos++;
       }
-      endX[cur] = oldPos;
-      if (oldPos + 1 >= an && newPos + 1 >= bn) { finalStep = cur; break; }
+      endX[cur] = oldPos + 2;
+      if (oldPos + 1 >= an && newPos + 1 >= bn) { finalStep = cur; finalD = d; break; }
     }
+    prevBase = base;
   }
-  if (finalStep < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
+  if (finalStep < 0) return null;
 
   // Backtrack: each step contributes its snake, then its single edit.
   const reversed = [];
   let cur = finalStep;
+  let d = finalD;
   for (;;) {
-    const snake = endX[cur] - editX[cur];
+    if (d === 0) {
+      const snake = endX[cur] - 1;
+      if (snake > 0) reversed.push([KEEP, snake]);
+      break;
+    }
+    const base = (d * (d + 1)) / 2;
+    const k = 2 * (cur - base) - d;
+    const kd = kind[cur];
+    const pk = kd === DELETE ? k - 1 : k + 1;
+    const pBase = ((d - 1) * d) / 2;
+    const prevIdx = pBase + ((pk + d - 1) >> 1);
+    const prevEnd = endX[prevIdx] - 2;
+    const editX = kd === DELETE ? prevEnd + 1 : prevEnd;
+    const snake = endX[cur] - 2 - editX;
     if (snake > 0) reversed.push([KEEP, snake]);
-    if (cur === 0) break;
-    reversed.push([kind[cur], 1]);
-    cur = prev[cur];
+    reversed.push([kd, 1]);
+    cur = prevIdx;
+    d--;
   }
   reversed.reverse();
   const runs = [];
@@ -235,92 +291,101 @@ function exactScript(a, ao, an, b, bo, bn) {
   return runs;
 }
 
-// ---------------------------------------------------------------------------
-// Anchor segmentation of the middle.
-//
-// Returns the script for the middle, or null when the anchors are too weak
-// and the caller should run the exact replica on the whole middle.
-// ---------------------------------------------------------------------------
-
-const ANCHOR_RUN_MIN = 3; // anchors stepping together that may split the middle
-const SEGMENT_MAX = 900; // a gap larger than this sends the caller to the replica
-const ANCHOR_RUNS_MIN = 4; // fewer split runs than this is not worth trusting
-
-function anchoredScript(a, ao, an, b, bo, bn, idCount) {
-  const countA = new Int32Array(idCount);
-  const countB = new Int32Array(idCount);
-  for (let i = 0; i < an; i++) countA[a[ao + i]]++;
-  for (let j = 0; j < bn; j++) countB[b[bo + j]]++;
-  const posB = new Int32Array(idCount).fill(-1);
-  for (let j = 0; j < bn; j++) {
-    const id = b[bo + j];
-    if (countB[id] === 1) posB[id] = j;
-  }
-  // The unique pairs, in old order: [oldIndex, newIndex].
-  const pairOld = [];
-  const pairNew = [];
-  for (let i = 0; i < an; i++) {
-    const id = a[ao + i];
-    if (countA[id] === 1 && countB[id] === 1) {
-      pairOld.push(i);
-      pairNew.push(posB[id]);
-    }
-  }
-  const u = pairOld.length;
-  if (u < ANCHOR_RUNS_MIN * ANCHOR_RUN_MIN) return null;
-
-  // Longest increasing subsequence of pairNew (patience, with parents).
-  const tails = []; // pair indices, by increasing pairNew
-  const parent = new Int32Array(u).fill(-1);
-  for (let i = 0; i < u; i++) {
-    let lo = 0;
-    let hi = tails.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (pairNew[tails[mid]] < pairNew[i]) lo = mid + 1;
-      else hi = mid;
-    }
-    if (lo > 0) parent[i] = tails[lo - 1];
-    if (lo === tails.length) tails.push(i);
-    else tails[lo] = i;
-  }
-  const chain = [];
-  for (let i = tails[tails.length - 1]; i !== -1; i = parent[i]) chain.push(i);
-  chain.reverse();
-
-  // Maximal runs of chain anchors stepping together in both texts.
-  const splits = []; // [oldStart, newStart, length]
-  let runStart = 0;
-  for (let t = 1; t <= chain.length; t++) {
-    const continues = t < chain.length &&
-      pairOld[chain[t]] === pairOld[chain[t - 1]] + 1 &&
-      pairNew[chain[t]] === pairNew[chain[t - 1]] + 1;
-    if (!continues) {
-      const len = t - runStart;
-      if (len >= ANCHOR_RUN_MIN) {
-        splits.push([pairOld[chain[runStart]], pairNew[chain[runStart]], len]);
+/**
+ * The same script as storageScript, for a stretch whose edit distance is
+ * too large to record whole. The search's next level depends only on the
+ * current level's endX row, so a forward pass keeps just the frontier row
+ * of every W-th level; the backtrack then replays each window from its
+ * snapshot, recording only that window, and walks back through it. Every
+ * choice (candidate validity, the house tie-break, the first step that
+ * reaches the end) is recomputed exactly as the storage pass makes it.
+ */
+function checkpointScript(a, ao, an, b, bo, bn, D) {
+  const W = Math.max(1, Math.floor(16_000_000 / (D + 1)));
+  // One level of the search from the previous level's endX row.
+  const stepLevel = (prevRow, d, record) => {
+    const row = new Int32Array(d + 1).fill(-2);
+    const kinds = record ? new Uint8Array(d + 1) : null;
+    let reachK = null;
+    for (let k = -d; k <= d; k += 2) {
+      const j = (k + d) >> 1;
+      const removeX = j > 0 ? prevRow[j - 1] : -2;
+      const addX = j < d ? prevRow[j] : -2;
+      const canRemove = removeX !== -2 && removeX + 1 < an;
+      const canAdd = addX !== -2 && addX - k < bn;
+      if (!canRemove && !canAdd) continue;
+      const byDeletion = canRemove ? removeX + 1 : -2;
+      const byInsertion = canAdd ? addX : -2;
+      let oldPos;
+      let kd;
+      if (byDeletion >= byInsertion) { oldPos = removeX + 1; kd = DELETE; }
+      else { oldPos = addX; kd = INSERT; }
+      let newPos = oldPos - k;
+      while (oldPos + 1 < an && newPos + 1 < bn && a[ao + oldPos + 1] === b[bo + newPos + 1]) {
+        oldPos++;
+        newPos++;
       }
-      runStart = t;
+      row[j] = oldPos;
+      if (record) kinds[j] = kd;
+      if (oldPos + 1 >= an && newPos + 1 >= bn) { reachK = k; break; }
+    }
+    return { row, kinds, reachK };
+  };
+
+  // Forward pass: snapshots at levels 0, W, 2W, ...
+  let x = -1;
+  let y = -1;
+  while (x + 1 < an && y + 1 < bn && a[ao + x + 1] === b[bo + y + 1]) { x++; y++; }
+  const opening = x;
+  const snaps = [new Int32Array([x])];
+  let prevRow = snaps[0];
+  let finalK = 0;
+  for (let d = 1; d <= D; d++) {
+    const { row, reachK } = stepLevel(prevRow, d, false);
+    if (d % W === 0) snaps.push(row);
+    prevRow = row;
+    if (d === D) {
+      if (reachK === null) throw new Error('makefun-diff: the search ended without reaching both ends');
+      finalK = reachK;
     }
   }
-  if (splits.length < ANCHOR_RUNS_MIN) return null;
 
-  const runs = [];
-  const pushGap = (gao, gan, gbo, gbn) => {
-    if (gan + gbn > SEGMENT_MAX) return false;
-    if (gan === 0 && gbn === 0) return true;
-    for (const r of exactScript(a, ao + gao, gan, b, bo + gbo, gbn)) runs.push(r);
-    return true;
-  };
-  let ca = 0;
-  let cb = 0;
-  for (const [o, p, len] of splits) {
-    if (!pushGap(ca, o - ca, cb, p - cb)) return null;
-    runs.push([KEEP, len]);
-    ca = o + len;
-    cb = p + len;
+  // Backtrack, one window at a time from the top.
+  const reversed = [];
+  let curD = D;
+  let curK = finalK;
+  while (curD > 0) {
+    const d0 = Math.floor((curD - 1) / W) * W;
+    const rows = [snaps[d0 / W]];
+    const kinds = [null];
+    for (let d = d0 + 1; d <= curD; d++) {
+      const { row, kinds: kd } = stepLevel(rows[d - d0 - 1], d, true);
+      rows.push(row);
+      kinds.push(kd);
+    }
+    while (curD > d0) {
+      const l = curD - d0;
+      const j = (curK + curD) >> 1;
+      const endX = rows[l][j];
+      const kd = kinds[l][j];
+      const prevK = kd === DELETE ? curK - 1 : curK + 1;
+      const prevEndX = rows[l - 1][(prevK + curD - 1) >> 1];
+      const editX = kd === DELETE ? prevEndX + 1 : prevEndX;
+      const snake = endX - editX;
+      if (snake > 0) reversed.push([KEEP, snake]);
+      reversed.push([kd, 1]);
+      curK = prevK;
+      curD--;
+    }
   }
-  if (!pushGap(ca, an - ca, cb, bn - cb)) return null;
+  if (opening + 1 > 0) reversed.push([KEEP, opening + 1]);
+  reversed.reverse();
+  const runs = [];
+  for (const [kd, count] of reversed) {
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last[0] === kd) last[1] += count;
+    else runs.push([kd, count]);
+  }
   return runs;
 }
 
@@ -438,13 +503,13 @@ export function run(input) {
   const an = n - prefix - suffix;
   const bn = m - prefix - suffix;
 
-  let middle;
-  if (an === 0 && bn === 0) middle = [];
-  else if (an + bn <= 500) middle = exactScript(a.ids, prefix, an, b.ids, prefix, bn);
-  else {
-    middle = anchoredScript(a.ids, prefix, an, b.ids, prefix, bn, it.repText.length);
-    if (middle === null) middle = exactScript(a.ids, prefix, an, b.ids, prefix, bn);
-  }
+  // The whole middle goes to the exact replica of the house search. An
+  // anchor-segmented shortcut used to sit here; adversarial testing showed
+  // it could keep a chain the house search would not, and no verification
+  // short of the full search caught every case, so the replica stands
+  // alone. Its speed comes from the flat typed arrays, the frontier-only
+  // distance pass with memoized snakes, and the checkpointed record.
+  const middle = an === 0 && bn === 0 ? [] : exactScript(a.ids, prefix, an, b.ids, prefix, bn);
 
   const runs = [];
   if (prefix > 0) runs.push([KEEP, prefix]);

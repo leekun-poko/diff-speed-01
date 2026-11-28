@@ -7,8 +7,8 @@
 A faster drop-in for make.fun's own makefun-diff 1.0.0. `run(input)` in
 `solve.js` returns the house program's patch of `{ old, new }` — the same
 header, the same hunks, the same tie-breaks — byte for byte on every input,
-while spending a fraction of the CPU time (about 10-16x faster than the
-house baseline on the practice set, measured locally).
+while spending less CPU time (about 2x faster than the house baseline on
+the practice set, measured locally).
 
 How it works:
 
@@ -16,19 +16,22 @@ How it works:
   the line strings; a stored representative line is compared code unit by
   code unit whenever both hashes and the length agree, so id equality is
   exactly line equality, and the patch slices only the lines it prints.
-- After the usual common prefix/suffix trim, lines occurring exactly once
-  in each side are paired and their longest increasing subsequence gives a
-  chain of anchors. A maximal run of at least 3 anchors stepping together
-  in both texts is kept outright and splits the rest into small gaps.
-- Every gap is solved by an exact replica of the house Myers search on
-  flat typed arrays (a frontier-only distance pass, then a storage pass
-  recording each step's predecessor, then a backtrack), with the house
-  tie-break — the candidate further into the old text, a deletion on a
-  tie — recomputed from the stored frontier values. Swapped neighbours,
-  repeated-line runs and moved blocks all stay inside gaps, so the house
-  rule itself decides every ambiguous corner.
-- If the anchors are too few or any gap is large, the replica runs on the
-  whole middle instead; small middles go straight to it.
+- After the usual common prefix/suffix trim, the middle is solved by an
+  exact replica of the house Myers search on flat typed arrays: a single
+  storage pass records each step's end position and edit kind in a
+  triangular array (positions biased so the array needs no fill pass),
+  then a backtrack derives each predecessor from the recorded kind. The
+  house tie-break — the candidate further into the old text, a deletion
+  on a tie — is applied exactly as the house applies it, so the script
+  is the house script, not merely a shortest one.
+- When the edit distance is so large that the triangular record would
+  exhaust memory, the same search is replayed window by window from
+  frontier snapshots instead, with the same choices throughout.
+- An anchor-chain shortcut (unique-line pairs, an LIS chain, gaps solved
+  exactly) was tried first and removed: adversarial testing with moved
+  blocks showed it could keep a chain the house search would not, in one
+  case at exactly the same edit count, so no distance check could catch
+  it. The replica stands alone.
 
 ## Run it
 
