@@ -71,7 +71,6 @@ function makeInterner() {
     repHash2: [], // id -> second hash of the representative line
     repLen: [], // id -> length of the representative line
   };
-
 }
 
 function sameLine(textA, startA, textB, startB, len) {
@@ -407,6 +406,23 @@ function buildPatch(oldText, a, newText, b, runs) {
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
+  }
+  if (input.old === input.new) {
+    // Identical texts are the header alone. The line count is the number of
+    // "\n"s, plus one for a last line with no newline when the text is not
+    // empty and does not end in one; string equality and indexOf are native,
+    // so this path never interns a line.
+    const t = input.old;
+    let lines = 0;
+    if (t.length > 0) {
+      let at = 0;
+      while ((at = t.indexOf('\n', at)) !== -1) {
+        lines++;
+        at++;
+      }
+      if (!t.endsWith('\n')) lines++;
+    }
+    return `${FORMAT} old=${lines} new=${lines} hunks=0 deleted=0 inserted=0\n`;
   }
   const it = makeInterner();
   const a = internText(it, input.old);
